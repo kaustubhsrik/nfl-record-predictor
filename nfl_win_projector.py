@@ -112,8 +112,8 @@ BASELINE_FEATURE_COLS = [
     "avg_turnover_margin_3yr",
 ]
 
-# Clean, non-collinear high-signal features for Enhanced Linear Regression & Random Forest
-ENHANCED_FEATURE_COLS = [
+# Pure on-field enhanced features (zero betting/market inputs — used for ablation)
+ON_FIELD_FEATURE_COLS = [
     "off_epa_weighted",
     "def_epa_weighted",
     "pythag_win_pct_weighted",
@@ -121,9 +121,14 @@ ENHANCED_FEATURE_COLS = [
     "overperformance_luck_y1",
     "late_pd_pg_y1",
     "qb_upgrade_pd_delta",
+    "new_head_coach",
+    "target_sos_pythag",
+]
+
+# Full enhanced feature set (on-field stats + opponent-adjusted market ratings)
+ENHANCED_FEATURE_COLS = ON_FIELD_FEATURE_COLS + [
     "market_srs_weighted",
     "preseason_wk1_rating",
-    "target_sos_pythag",
 ]
 
 # Directory for saving diagnostic scatter plots & feature importance charts
@@ -545,11 +550,20 @@ def generate_evaluation_plots(
         for bars_grp in (b1, b2, b3, b4):
             for bar in bars_grp:
                 h = bar.get_height()
-                ax0.text(bar.get_x() + bar.get_width() / 2.0, h + 0.35, f"{h:.1f}%", ha="center", va="bottom", fontsize=8.5, weight="bold")
+                ax0.text(
+                    bar.get_x() + bar.get_width() / 2.0,
+                    h + 0.35,
+                    f"{h:.1f}%",
+                    ha="center",
+                    va="bottom",
+                    rotation=90,
+                    fontsize=8.2,
+                    weight="bold",
+                )
 
         ax0.set_xticks(x_idx)
         ax0.set_xticklabels([f"{y} Season" for y in short_yrs], fontsize=11, weight="bold")
-        ax0.set_ylim(75.0, 102.0)
+        ax0.set_ylim(75.0, 104.5)
         ax0.set_ylabel("Prediction Accuracy (%)", fontsize=11.5, weight="bold")
         ax0.set_title("Vegas vs. Models (1st-Degree & 2nd-Degree Floor–Ceiling Accuracy)", fontsize=12.5, weight="bold")
         ax0.grid(True, axis="y", linestyle=":", alpha=0.5)
@@ -827,6 +841,45 @@ def compute_qb_upgrade_for_window(
     return pd.DataFrame(rows)
 
 
+def compute_coach_turnover_for_window(
+    target_year: int,
+    sched_clean: pd.DataFrame,
+) -> pd.DataFrame:
+    """
+    Detect whether each team enters `target_year` Week 1 with a different head
+    coach than their primary head coach in `target_year - 1` (`1.0` = new coach,
+    `0.0` = returning coach).
+    """
+    if "home_coach" not in sched_clean.columns or "away_coach" not in sched_clean.columns:
+        return pd.DataFrame(columns=["team", "new_head_coach"])
+
+    def _team_coaches(yr: int) -> pd.DataFrame:
+        sub = sched_clean[sched_clean["season"] == yr]
+        h = sub[["week", "home_team", "home_coach"]].rename(
+            columns={"home_team": "team", "home_coach": "coach"}
+        )
+        a = sub[["week", "away_team", "away_coach"]].rename(
+            columns={"away_team": "team", "away_coach": "coach"}
+        )
+        return pd.concat([h, a], ignore_index=True).sort_values("week")
+
+    c_ty = _team_coaches(target_year)
+    c_y1 = _team_coaches(target_year - 1)
+
+    rows = []
+    for team, grp in c_ty.groupby("team"):
+        wk1_coach = grp.iloc[0]["coach"]
+        y1_tm = c_y1[c_y1["team"] == team]
+        if not y1_tm.empty and y1_tm["coach"].notna().any() and pd.notna(wk1_coach):
+            prev_coach = y1_tm["coach"].mode().iloc[0]
+            changed = 1.0 if str(wk1_coach).strip() != str(prev_coach).strip() else 0.0
+        else:
+            changed = 0.0
+        rows.append({"team": team, "new_head_coach": changed})
+
+    return pd.DataFrame(rows)
+
+
 def compute_seasonal_market_srs(sched_clean: pd.DataFrame) -> pd.DataFrame:
     """
     Compute iterative opponent-adjusted Simple Rating System (SRS) on market
@@ -1078,10 +1131,14 @@ def build_rolling_window_dataset_for_spec(
 
     enhanced_df = pd.DataFrame(records)
 
-    # --- 3. Smart Quarterback Upgrade / Downgrade Delta ---
+    # --- 3. Smart Quarterback Upgrade / Downgrade Delta & Head Coach Turnover ---
     qb_delta_df = compute_qb_upgrade_for_window(window_years, target_yr, qb_game_log)
     enhanced_df = enhanced_df.merge(qb_delta_df, on="team", how="left")
     enhanced_df["qb_upgrade_pd_delta"] = enhanced_df["qb_upgrade_pd_delta"].fillna(0.0)
+
+    coach_df = compute_coach_turnover_for_window(target_yr, sched_clean)
+    enhanced_df = enhanced_df.merge(coach_df, on="team", how="left")
+    enhanced_df["new_head_coach"] = enhanced_df["new_head_coach"].fillna(0.0)
 
     # --- 3B. Pre-Season Week 1 Opening Market Rating (anchored to prior-window SRS) ---
     prior_anchor = dict(
@@ -1215,7 +1272,8 @@ def build_master_dataset(
 ) -> pd.DataFrame:
     """
     Build the master dataset across all requested `(start_yr, end_yr, target_yr)`
-    windows and impute any missing feature entries.
+    windows. Missing feature values are imputed strictly inside training pipelines
+    to avoid any train/test leakage.
     """
     seasonal_metrics = compute_seasonal_team_metrics(pbp_clean, sched_clean)
     qb_game_log = build_qb_game_log(sched_clean)
@@ -1229,10 +1287,6 @@ def build_master_dataset(
     ]
     master_df = pd.concat(yearly_dfs, ignore_index=True)
     master_df = master_df.dropna(subset=["target_wins"]).reset_index(drop=True)
-
-    all_feature_cols = list(dict.fromkeys(BASELINE_FEATURE_COLS + ENHANCED_FEATURE_COLS))
-    imputer = SimpleImputer(strategy="median")
-    master_df[all_feature_cols] = imputer.fit_transform(master_df[all_feature_cols])
 
     return master_df
 
@@ -1300,7 +1354,7 @@ def evaluate_predictions_in_wins(
 
 def compute_team_floor_and_ceiling(
     pred_wins: np.ndarray,
-    rf_model: RandomForestRegressor,
+    rf_model: BaseEstimator,
     X_features: pd.DataFrame,
     games: Union[np.ndarray, float],
 ) -> Tuple[np.ndarray, np.ndarray]:
@@ -1312,9 +1366,16 @@ def compute_team_floor_and_ceiling(
         e.g., projected 10.0W -> 8-9 to 12-5).
     """
     games_arr = np.broadcast_to(np.asarray(games, dtype=float), len(pred_wins))
+    if isinstance(rf_model, Pipeline):
+        X_in = rf_model.named_steps["imputer"].transform(X_features)
+        rf_est = rf_model.named_steps["model"]
+    else:
+        X_in = X_features.values
+        rf_est = rf_model
+
     tree_preds = np.array([
-        calibrate_win_pct(t.predict(X_features.values)) * games_arr
-        for t in rf_model.estimators_
+        calibrate_win_pct(t.predict(X_in)) * games_arr
+        for t in rf_est.estimators_
     ])
     tree_std = np.std(tree_preds, axis=0)
     med_std = float(np.median(tree_std))
@@ -1344,30 +1405,107 @@ def calibrate_win_pct(raw_win_pct: np.ndarray, gamma: float = DISPERSION_GAMMA) 
     return np.clip(0.50 + gamma * (np.asarray(raw_win_pct, dtype=float) - 0.50), 0.08, 0.92)
 
 
+def build_baseline_lr() -> Pipeline:
+    """Return the 4-feature Baseline Linear Regression with leakage-free median imputation."""
+    return Pipeline([
+        ("imputer", SimpleImputer(strategy="median")),
+        ("model", LinearRegression()),
+    ])
+
+
 def build_models() -> Dict[str, BaseEstimator]:
     """
-    Return the Linear Regression and Random Forest candidate models.
+    Return the Linear Regression and Random Forest candidate models, each with
+    in-fold median imputation so no test-set statistics leak into training.
     """
     return {
         "Enhanced Linear Regression": Pipeline([
+            ("imputer", SimpleImputer(strategy="median")),
             ("scaler", StandardScaler()),
             ("model", LinearRegression()),
         ]),
-        "Random Forest (Depth=4, Leaf=5)": RandomForestRegressor(
-            n_estimators=300,
-            max_depth=4,
-            min_samples_leaf=5,
-            max_features=0.7,
-            random_state=42,
-        ),
-        "Random Forest (Depth=5, Leaf=3)": RandomForestRegressor(
-            n_estimators=300,
-            max_depth=5,
-            min_samples_leaf=3,
-            max_features=0.7,
-            random_state=42,
-        ),
+        "Random Forest (Depth=4, Leaf=5)": Pipeline([
+            ("imputer", SimpleImputer(strategy="median")),
+            ("model", RandomForestRegressor(
+                n_estimators=300,
+                max_depth=4,
+                min_samples_leaf=5,
+                max_features=0.7,
+                random_state=42,
+            )),
+        ]),
+        "Random Forest (Depth=5, Leaf=3)": Pipeline([
+            ("imputer", SimpleImputer(strategy="median")),
+            ("model", RandomForestRegressor(
+                n_estimators=300,
+                max_depth=5,
+                min_samples_leaf=3,
+                max_features=0.7,
+                random_state=42,
+            )),
+        ]),
     }
+
+
+def select_best_gamma_cv(
+    train_df: pd.DataFrame,
+    estimator: BaseEstimator,
+    feature_cols: Sequence[str],
+    gamma_grid: Sequence[float] = (1.00, 1.10, 1.20, 1.30),
+) -> float:
+    """
+    Select the dispersion calibration factor `gamma` strictly via
+    Leave-One-Window-Out cross-validation inside `train_df` (zero test leakage).
+    """
+    if train_df["window_label"].nunique() < 3:
+        return DISPERSION_GAMMA
+
+    logo = LeaveOneGroupOut()
+    groups = train_df["window_label"].values
+    y_win_pct = train_df["target_win_pct"].values
+    y_wins = train_df["target_wins"].values
+    games = train_df["target_games"].values
+
+    oof_raw = np.zeros(len(train_df))
+    for tr_idx, val_idx in logo.split(train_df, y_win_pct, groups):
+        m = clone(estimator).fit(
+            train_df.iloc[tr_idx][list(feature_cols)], y_win_pct[tr_idx]
+        )
+        oof_raw[val_idx] = m.predict(train_df.iloc[val_idx][list(feature_cols)])
+
+    best_gamma = float(gamma_grid[0])
+    best_mae = float("inf")
+    for g in gamma_grid:
+        preds = calibrate_win_pct(oof_raw, gamma=float(g)) * games
+        mae = float(mean_absolute_error(y_wins, preds))
+        if mae < best_mae:
+            best_mae = mae
+            best_gamma = float(g)
+    return best_gamma
+
+
+def paired_bootstrap_mae_ci(
+    y_true: np.ndarray,
+    pred_a: np.ndarray,
+    pred_b: np.ndarray,
+    n_boot: int = 1000,
+    seed: int = 42,
+) -> Tuple[float, float, float]:
+    """
+    Compute mean(MAE_A - MAE_B) and 95% paired-bootstrap confidence interval
+    across team-seasons. Positive values indicate Model B has lower error.
+    """
+    err_a = np.abs(y_true - pred_a)
+    err_b = np.abs(y_true - pred_b)
+    diff = err_a - err_b
+    rng = np.random.default_rng(seed)
+    n = len(diff)
+    boot_means = np.empty(n_boot, dtype=float)
+    for i in range(n_boot):
+        idx = rng.integers(0, n, size=n)
+        boot_means[i] = float(np.mean(diff[idx]))
+    lo, hi = np.percentile(boot_means, [2.5, 97.5])
+    return float(np.mean(diff)), float(lo), float(hi)
 
 
 def run_walk_forward_backtest(
@@ -1377,17 +1515,20 @@ def run_walk_forward_backtest(
 ) -> pd.DataFrame:
     """
     Walk-Forward Expanding-Window Backtest across 1999–2025:
-    Starts with `min_initial_windows` of history, predicts the next out-of-sample
-    season, scores Linear Regression vs. Random Forest, and expands the training
-    set year-by-year through 2025.
+    Starts with `min_initial_windows` of history, tunes dispersion `gamma`
+    strictly inside the training windows via nested CV, predicts the next
+    out-of-sample season, and also runs a feature ablation (On-Field Only vs.
+    Full + Market) with 95% paired-bootstrap confidence intervals.
     """
     ordered_labels = [format_window_label(w) for w in all_windows]
     models = build_models()
-    rf_template = models["Random Forest (Depth=5, Leaf=3)"]
+    rf_template = models["Random Forest (Depth=4, Leaf=5)"]
     lr_template = models["Enhanced Linear Regression"]
+    base_template = build_baseline_lr()
 
     rows = []
-    all_base_preds, all_lr_preds, all_rf_preds, all_actuals, all_games = [], [], [], [], []
+    all_base_preds, all_onfield_lr, all_onfield_rf = [], [], []
+    all_lr_preds, all_rf_preds, all_actuals, all_games = [], [], [], []
 
     for idx in range(min_initial_windows, len(ordered_labels)):
         train_labels = ordered_labels[:idx]
@@ -1399,25 +1540,58 @@ def run_walk_forward_backtest(
         y_true = te_df["target_wins"].values
         games = te_df["target_games"].values
 
+        # Inner nested CV for dispersion gamma once >= 5 training windows are available
+        gamma_lr = (
+            select_best_gamma_cv(tr_df, lr_template, ENHANCED_FEATURE_COLS)
+            if idx >= 5
+            else 1.20
+        )
+        gamma_rf = (
+            select_best_gamma_cv(tr_df, rf_template, ENHANCED_FEATURE_COLS)
+            if idx >= 5
+            else 1.20
+        )
+
         # 1. Baseline Linear Regression (4 raw features -> raw wins)
-        base_lr = LinearRegression().fit(
+        base_lr = clone(base_template).fit(
             tr_df[BASELINE_FEATURE_COLS], tr_df["target_wins"]
         )
         pred_base = base_lr.predict(te_df[BASELINE_FEATURE_COLS])
 
-        # 2. Enhanced Linear Regression (era-normalized & dispersion-calibrated win % * games)
+        # 2. On-Field Enhanced Ablation (9 non-market features)
+        onf_lr = clone(lr_template).fit(
+            tr_df[ON_FIELD_FEATURE_COLS], tr_df["target_win_pct"]
+        )
+        pred_onf_lr = calibrate_win_pct(
+            onf_lr.predict(te_df[ON_FIELD_FEATURE_COLS]), gamma=gamma_lr
+        ) * games
+
+        onf_rf = clone(rf_template).fit(
+            tr_df[ON_FIELD_FEATURE_COLS], tr_df["target_win_pct"]
+        )
+        pred_onf_rf = calibrate_win_pct(
+            onf_rf.predict(te_df[ON_FIELD_FEATURE_COLS]), gamma=gamma_rf
+        ) * games
+
+        # 3. Full Enhanced Linear Regression (+ market ratings)
         enh_lr = clone(lr_template).fit(
             tr_df[ENHANCED_FEATURE_COLS], tr_df["target_win_pct"]
         )
-        pred_lr = calibrate_win_pct(enh_lr.predict(te_df[ENHANCED_FEATURE_COLS])) * games
+        pred_lr = calibrate_win_pct(
+            enh_lr.predict(te_df[ENHANCED_FEATURE_COLS]), gamma=gamma_lr
+        ) * games
 
-        # 3. Random Forest Regressor (era-normalized & dispersion-calibrated win % * games)
+        # 4. Full Tuned Random Forest Regressor (+ market ratings)
         rf_model = clone(rf_template).fit(
             tr_df[ENHANCED_FEATURE_COLS], tr_df["target_win_pct"]
         )
-        pred_rf = calibrate_win_pct(rf_model.predict(te_df[ENHANCED_FEATURE_COLS])) * games
+        pred_rf = calibrate_win_pct(
+            rf_model.predict(te_df[ENHANCED_FEATURE_COLS]), gamma=gamma_rf
+        ) * games
 
         all_base_preds.extend(pred_base)
+        all_onfield_lr.extend(pred_onf_lr)
+        all_onfield_rf.extend(pred_onf_rf)
         all_lr_preds.extend(pred_lr)
         all_rf_preds.extend(pred_rf)
         all_actuals.extend(y_true)
@@ -1428,13 +1602,15 @@ def run_walk_forward_backtest(
         m_rf = evaluate_predictions_in_wins(y_true, pred_rf, games)
 
         rows.append({
-            "Train Windows": idx,
+            "Train": idx,
             "Out-of-Sample Window": test_label,
-            "Baseline LR MAE": round(m_base["mae"], 3),
-            "Enhanced LR MAE": round(m_lr["mae"], 3),
-            "Random Forest MAE": round(m_rf["mae"], 3),
-            "LR Accuracy (%)": f"{m_lr['accuracy_pct']:.1f}%",
-            "RF Accuracy (%)": f"{m_rf['accuracy_pct']:.1f}%",
+            "Base MAE": round(m_base["mae"], 3),
+            "Enh LR MAE": round(m_lr["mae"], 3),
+            "RF MAE": round(m_rf["mae"], 3),
+            "LR R^2": round(m_lr["r2"], 3),
+            "RF R^2": round(m_rf["r2"], 3),
+            "LR Acc (%)": f"{m_lr['accuracy_pct']:.1f}%",
+            "RF Acc (%)": f"{m_rf['accuracy_pct']:.1f}%",
         })
 
     wf_df = pd.DataFrame(rows)
@@ -1449,45 +1625,74 @@ def run_walk_forward_backtest(
     print("=" * 98)
     print(wf_df.to_string(index=False))
 
-    tot_base = evaluate_predictions_in_wins(
-        np.array(all_actuals), np.array(all_base_preds), np.array(all_games)
-    )
-    tot_lr = evaluate_predictions_in_wins(
-        np.array(all_actuals), np.array(all_lr_preds), np.array(all_games)
-    )
-    tot_rf = evaluate_predictions_in_wins(
-        np.array(all_actuals), np.array(all_rf_preds), np.array(all_games)
-    )
+    act_arr = np.array(all_actuals)
+    gam_arr = np.array(all_games)
+    base_arr = np.array(all_base_preds)
+    onf_lr_arr = np.array(all_onfield_lr)
+    onf_rf_arr = np.array(all_onfield_rf)
+    lr_arr = np.array(all_lr_preds)
+    rf_arr = np.array(all_rf_preds)
 
-    col_hdr = f"Model ({len(rows)} Out-of-Sample Seasons, {len(all_actuals)} Team-Seasons)"
+    tot_base = evaluate_predictions_in_wins(act_arr, base_arr, gam_arr)
+    tot_onf_lr = evaluate_predictions_in_wins(act_arr, onf_lr_arr, gam_arr)
+    tot_onf_rf = evaluate_predictions_in_wins(act_arr, onf_rf_arr, gam_arr)
+    tot_lr = evaluate_predictions_in_wins(act_arr, lr_arr, gam_arr)
+    tot_rf = evaluate_predictions_in_wins(act_arr, rf_arr, gam_arr)
+
+    col_hdr = f"Model / Ablation ({len(rows)} Seasons, {len(act_arr)} Team-Seasons)"
     summary_wf = pd.DataFrame([
         {
-            col_hdr: "Baseline Linear Regression (4 Raw Features)",
-            "Accuracy (%)": f"{tot_base['accuracy_pct']:.2f}%",
-            "Record .500+ Acc (%)": f"{tot_base['tier_acc_pct']:.1f}%",
-            "Within ±2 Wins (%)": f"{tot_base['within_2_5_pct']:.1f}%",
-            "Overall MAE": round(tot_base["mae"], 3),
-            "Overall R^2": round(tot_base["r2"], 3),
+            col_hdr: "Baseline MLR (4 Unweighted Features)",
+            "MAE (Wins)": round(tot_base["mae"], 3),
+            "R^2": round(tot_base["r2"], 3),
+            "Within ±2W (%)": f"{tot_base['within_2_5_pct']:.1f}%",
+            ".500+ Acc (%)": f"{tot_base['tier_acc_pct']:.1f}%",
+            "Norm Acc (%)": f"{tot_base['accuracy_pct']:.2f}%",
         },
         {
-            col_hdr: "Enhanced Linear Regression (Era-Normalized)",
-            "Accuracy (%)": f"{tot_lr['accuracy_pct']:.2f}%",
-            "Record .500+ Acc (%)": f"{tot_lr['tier_acc_pct']:.1f}%",
-            "Within ±2 Wins (%)": f"{tot_lr['within_2_5_pct']:.1f}%",
-            "Overall MAE": round(tot_lr["mae"], 3),
-            "Overall R^2": round(tot_lr["r2"], 3),
+            col_hdr: "On-Field Enhanced MLR (9 Stats, No Market)",
+            "MAE (Wins)": round(tot_onf_lr["mae"], 3),
+            "R^2": round(tot_onf_lr["r2"], 3),
+            "Within ±2W (%)": f"{tot_onf_lr['within_2_5_pct']:.1f}%",
+            ".500+ Acc (%)": f"{tot_onf_lr['tier_acc_pct']:.1f}%",
+            "Norm Acc (%)": f"{tot_onf_lr['accuracy_pct']:.2f}%",
         },
         {
-            col_hdr: "Random Forest Regressor (Era-Normalized)",
-            "Accuracy (%)": f"{tot_rf['accuracy_pct']:.2f}%",
-            "Record .500+ Acc (%)": f"{tot_rf['tier_acc_pct']:.1f}%",
-            "Within ±2 Wins (%)": f"{tot_rf['within_2_5_pct']:.1f}%",
-            "Overall MAE": round(tot_rf["mae"], 3),
-            "Overall R^2": round(tot_rf["r2"], 3),
+            col_hdr: "On-Field Tuned RF (9 Stats, No Market)",
+            "MAE (Wins)": round(tot_onf_rf["mae"], 3),
+            "R^2": round(tot_onf_rf["r2"], 3),
+            "Within ±2W (%)": f"{tot_onf_rf['within_2_5_pct']:.1f}%",
+            ".500+ Acc (%)": f"{tot_onf_rf['tier_acc_pct']:.1f}%",
+            "Norm Acc (%)": f"{tot_onf_rf['accuracy_pct']:.2f}%",
+        },
+        {
+            col_hdr: "Full Enhanced MLR (11 Features + Market)",
+            "MAE (Wins)": round(tot_lr["mae"], 3),
+            "R^2": round(tot_lr["r2"], 3),
+            "Within ±2W (%)": f"{tot_lr['within_2_5_pct']:.1f}%",
+            ".500+ Acc (%)": f"{tot_lr['tier_acc_pct']:.1f}%",
+            "Norm Acc (%)": f"{tot_lr['accuracy_pct']:.2f}%",
+        },
+        {
+            col_hdr: "Full Tuned RF (11 Features + Market)",
+            "MAE (Wins)": round(tot_rf["mae"], 3),
+            "R^2": round(tot_rf["r2"], 3),
+            "Within ±2W (%)": f"{tot_rf['within_2_5_pct']:.1f}%",
+            ".500+ Acc (%)": f"{tot_rf['tier_acc_pct']:.1f}%",
+            "Norm Acc (%)": f"{tot_rf['accuracy_pct']:.2f}%",
         },
     ])
     print("-" * 98)
     print(summary_wf.to_string(index=False))
+
+    d_base_onf, lo1, hi1 = paired_bootstrap_mae_ci(act_arr, base_arr, onf_lr_arr)
+    d_base_full, lo2, hi2 = paired_bootstrap_mae_ci(act_arr, base_arr, lr_arr)
+    d_onf_full, lo3, hi3 = paired_bootstrap_mae_ci(act_arr, onf_lr_arr, lr_arr)
+    print("-" * 98)
+    print("95% PAIRED-BOOTSTRAP CONFIDENCE INTERVALS ON WALK-FORWARD MAE REDUCTION:")
+    print(f"  Baseline -> On-Field MLR : {d_base_onf:+.3f} wins  [95% CI: {lo1:+.3f}, {hi1:+.3f}]")
+    print(f"  Baseline -> Full MLR     : {d_base_full:+.3f} wins  [95% CI: {lo2:+.3f}, {hi2:+.3f}]")
+    print(f"  On-Field -> Full MLR     : {d_onf_full:+.3f} wins  [95% CI: {lo3:+.3f}, {hi3:+.3f}]")
     return wf_df
 
 
@@ -1495,11 +1700,12 @@ def train_and_evaluate_custom_windows(
     master_df: pd.DataFrame,
     train_windows: Sequence[Tuple[int, int, int]],
     test_windows: Sequence[Tuple[int, int, int]],
-) -> None:
+) -> Tuple[str, float, float]:
     """
-    Cross-validate Linear Regression and Random Forest on `train_windows`,
-    display feature importances, and evaluate both models out-of-sample on
-    every range in `test_windows`.
+    Cross-validate Linear Regression, Random Forest, and dispersion `gamma`
+    strictly on `train_windows`, display feature importances, and evaluate both
+    models out-of-sample on every range in `test_windows`.
+    Returns `(best_rf_name, gamma_lr, gamma_rf)` for downstream 2026 projection.
     """
     train_labels = [format_window_label(w) for w in train_windows]
     test_labels = [format_window_label(w) for w in test_windows]
@@ -1519,50 +1725,66 @@ def train_and_evaluate_custom_windows(
     games = train_df["target_games"].values
 
     candidates = build_models()
+    base_template = build_baseline_lr()
     cv_rows = []
 
     # 1. Baseline 4-Feature Linear Regression CV
     oof_base = np.zeros(len(train_df))
     for tr_idx, val_idx in logo.split(train_df, y_wins, groups):
-        m = LinearRegression().fit(
+        m = clone(base_template).fit(
             train_df.iloc[tr_idx][BASELINE_FEATURE_COLS], y_wins[tr_idx]
         )
         oof_base[val_idx] = m.predict(train_df.iloc[val_idx][BASELINE_FEATURE_COLS])
     bm = evaluate_predictions_in_wins(y_wins, oof_base, games)
     cv_rows.append({
         "Model Architecture": "Baseline Linear Regression (4 Raw Features)",
-        "CV Accuracy (%)": f"{bm['accuracy_pct']:.2f}%",
-        "Record .500+ Acc (%)": f"{bm['tier_acc_pct']:.1f}%",
-        "Within ±2 Wins (%)": f"{bm['within_2_5_pct']:.1f}%",
         "CV MAE (Wins)": round(bm["mae"], 3),
         "CV R^2": round(bm["r2"], 3),
+        "Within ±2W (%)": f"{bm['within_2_5_pct']:.1f}%",
+        ".500+ Acc (%)": f"{bm['tier_acc_pct']:.1f}%",
+        "Norm Acc (%)": f"{bm['accuracy_pct']:.2f}%",
     })
 
-    best_rf_name = "Random Forest (Depth=5, Leaf=3)"
+    # Tune dispersion gamma strictly inside the 19 training windows (zero test leakage)
+    gamma_lr = select_best_gamma_cv(
+        train_df, candidates["Enhanced Linear Regression"], ENHANCED_FEATURE_COLS
+    )
+
+    best_rf_name = "Random Forest (Depth=4, Leaf=5)"
     best_rf_mae = float("inf")
+    best_gamma_rf = 1.20
 
     for name, est in candidates.items():
+        gamma_cand = (
+            gamma_lr
+            if name == "Enhanced Linear Regression"
+            else select_best_gamma_cv(train_df, est, ENHANCED_FEATURE_COLS)
+        )
         oof_pred = np.zeros(len(train_df))
         for tr_idx, val_idx in logo.split(train_df, y_win_pct, groups):
             m = clone(est).fit(
                 train_df.iloc[tr_idx][ENHANCED_FEATURE_COLS], y_win_pct[tr_idx]
             )
             oof_pred[val_idx] = (
-                calibrate_win_pct(m.predict(train_df.iloc[val_idx][ENHANCED_FEATURE_COLS]))
+                calibrate_win_pct(
+                    m.predict(train_df.iloc[val_idx][ENHANCED_FEATURE_COLS]),
+                    gamma=gamma_cand,
+                )
                 * games[val_idx]
             )
         metrics = evaluate_predictions_in_wins(y_wins, oof_pred, games)
         cv_rows.append({
-            "Model Architecture": name,
-            "CV Accuracy (%)": f"{metrics['accuracy_pct']:.2f}%",
-            "Record .500+ Acc (%)": f"{metrics['tier_acc_pct']:.1f}%",
-            "Within ±2 Wins (%)": f"{metrics['within_2_5_pct']:.1f}%",
+            "Model Architecture": f"{name} (gamma={gamma_cand:.2f})",
             "CV MAE (Wins)": round(metrics["mae"], 3),
             "CV R^2": round(metrics["r2"], 3),
+            "Within ±2W (%)": f"{metrics['within_2_5_pct']:.1f}%",
+            ".500+ Acc (%)": f"{metrics['tier_acc_pct']:.1f}%",
+            "Norm Acc (%)": f"{metrics['accuracy_pct']:.2f}%",
         })
         if name.startswith("Random Forest") and metrics["mae"] < best_rf_mae:
             best_rf_mae = metrics["mae"]
             best_rf_name = name
+            best_gamma_rf = gamma_cand
 
     print("\n" + "=" * 98)
     print(
@@ -1572,11 +1794,12 @@ def train_and_evaluate_custom_windows(
     print("=" * 98)
     print(f"Active Training Windows ({len(train_labels)}): {', '.join(train_labels)}")
     print(f"Active Testing Windows  ({len(test_labels)}): {', '.join(test_labels)}")
+    print(f"CV-Selected RF: {best_rf_name} | CV-Tuned Gamma: LR={gamma_lr:.2f}, RF={best_gamma_rf:.2f}")
     print("-" * 98)
     print(pd.DataFrame(cv_rows).sort_values("CV MAE (Wins)").to_string(index=False))
 
     # Fit final Linear Regression & Random Forest models on all 19 TRAIN_WINDOWS
-    base_lr_model = LinearRegression().fit(
+    base_lr_model = clone(base_template).fit(
         train_df[BASELINE_FEATURE_COLS], train_df["target_wins"]
     )
     enh_lr_model = clone(candidates["Enhanced Linear Regression"]).fit(
@@ -1588,10 +1811,11 @@ def train_and_evaluate_custom_windows(
 
     # Display Feature Importance (Linear Regression Standardized Coefs & Random Forest Importance)
     lr_coefs = enh_lr_model.named_steps["model"].coef_
+    rf_importances = rf_model.named_steps["model"].feature_importances_
     imp_df = pd.DataFrame({
         "Feature": ENHANCED_FEATURE_COLS,
         "LR_Impact_17G_Wins": (lr_coefs * 17.0).round(3),
-        "RF_Importance (%)": (rf_model.feature_importances_ * 100.0).round(1),
+        "RF_Importance (%)": (rf_importances * 100.0).round(1),
     }).sort_values(by="RF_Importance (%)", ascending=False)
 
     print("\n" + "-" * 98)
@@ -1613,11 +1837,11 @@ def train_and_evaluate_custom_windows(
 
         pred_base = base_lr_model.predict(w_df[BASELINE_FEATURE_COLS])
         pred_lr = (
-            calibrate_win_pct(enh_lr_model.predict(w_df[ENHANCED_FEATURE_COLS]))
+            calibrate_win_pct(enh_lr_model.predict(w_df[ENHANCED_FEATURE_COLS]), gamma=gamma_lr)
             * w_games
         )
         pred_rf = (
-            calibrate_win_pct(rf_model.predict(w_df[ENHANCED_FEATURE_COLS]))
+            calibrate_win_pct(rf_model.predict(w_df[ENHANCED_FEATURE_COLS]), gamma=best_gamma_rf)
             * w_games
         )
         pred_vegas = w_df["vegas_preseason_wins"].values
@@ -1640,14 +1864,15 @@ def train_and_evaluate_custom_windows(
 
         test_summary_rows.append({
             "Test Window": w_label,
-            "Vegas Acc (%)": f"{m_vegas['accuracy_pct']:.1f}%",
-            "Enh LR Acc (%)": f"{m_lr['accuracy_pct']:.1f}%",
-            "RF Acc (%)": f"{m_rf['accuracy_pct']:.1f}%",
-            "2nd-Deg Range Acc": f"{m_lr['second_deg_acc_pct']:.1f}%",
-            "In Floor-Ceil (%)": f"{m_lr['floor_ceil_hit_pct']:.1f}%",
             "Vegas MAE": round(m_vegas["mae"], 3),
             "Enh LR MAE": round(m_lr["mae"], 3),
             "RF MAE": round(m_rf["mae"], 3),
+            "Enh LR R^2": round(m_lr["r2"], 3),
+            "RF R^2": round(m_rf["r2"], 3),
+            "LR Acc (%)": f"{m_lr['accuracy_pct']:.1f}%",
+            "RF Acc (%)": f"{m_rf['accuracy_pct']:.1f}%",
+            "2nd-Deg Acc": f"{m_lr['second_deg_acc_pct']:.1f}%",
+            "In Band (%)": f"{m_lr['floor_ceil_hit_pct']:.1f}%",
             "Beat/Tie Vegas": f"{beat_vegas_pct:.1f}%",
         })
 
@@ -1708,12 +1933,16 @@ def train_and_evaluate_custom_windows(
 
     # Generate and save diagnostic scatter plots & Random Forest feature importance chart
     generate_evaluation_plots(pd.concat(all_test_dfs, ignore_index=True), imp_df)
+    return best_rf_name, gamma_lr, best_gamma_rf
 
 
 def project_2026_season(
     master_df: pd.DataFrame,
     pbp_clean: pd.DataFrame,
     sched_clean: pd.DataFrame,
+    best_rf_name: str = "Random Forest (Depth=4, Leaf=5)",
+    gamma_lr: float = 1.20,
+    gamma_rf: float = 1.20,
 ) -> pd.DataFrame:
     """
     STAGE 4: Train on all 24 completed historical windows (1999–2025) and
@@ -1785,6 +2014,7 @@ def project_2026_season(
             row["wins_2025"] = 8
 
         row["qb_upgrade_pd_delta"] = 0.0
+        row["new_head_coach"] = 0.0
         row["target_sos_pythag"] = 0.500
         records.append(row)
 
@@ -1795,25 +2025,27 @@ def project_2026_season(
         .merge(enhanced_2026, on="team", how="inner")
     )
 
-    all_feature_cols = list(dict.fromkeys(BASELINE_FEATURE_COLS + ENHANCED_FEATURE_COLS))
-    imputer = SimpleImputer(strategy="median").fit(master_df[all_feature_cols])
-    df_2026[all_feature_cols] = imputer.transform(df_2026[all_feature_cols])
-
     # Fit models on all 24 completed historical windows (1999-2025)
     candidates = build_models()
-    base_lr = LinearRegression().fit(
+    base_lr = build_baseline_lr().fit(
         master_df[BASELINE_FEATURE_COLS], master_df["target_wins"]
     )
     enh_lr = clone(candidates["Enhanced Linear Regression"]).fit(
         master_df[ENHANCED_FEATURE_COLS], master_df["target_win_pct"]
     )
-    rf_model = clone(candidates["Random Forest (Depth=5, Leaf=3)"]).fit(
+    rf_model = clone(candidates[best_rf_name]).fit(
         master_df[ENHANCED_FEATURE_COLS], master_df["target_win_pct"]
     )
 
     pred_base_26 = base_lr.predict(df_2026[BASELINE_FEATURE_COLS])
-    pred_lr_26 = calibrate_win_pct(enh_lr.predict(df_2026[ENHANCED_FEATURE_COLS])) * 17.0
-    pred_rf_26 = calibrate_win_pct(rf_model.predict(df_2026[ENHANCED_FEATURE_COLS])) * 17.0
+    pred_lr_26 = (
+        calibrate_win_pct(enh_lr.predict(df_2026[ENHANCED_FEATURE_COLS]), gamma=gamma_lr)
+        * 17.0
+    )
+    pred_rf_26 = (
+        calibrate_win_pct(rf_model.predict(df_2026[ENHANCED_FEATURE_COLS]), gamma=gamma_rf)
+        * 17.0
+    )
     floor_26, ceil_26 = compute_team_floor_and_ceiling(
         pred_lr_26, rf_model, df_2026[ENHANCED_FEATURE_COLS], 17.0
     )
@@ -1869,10 +2101,19 @@ def main() -> None:
         run_walk_forward_backtest(master_dataset, ALL_HISTORICAL_WINDOWS)
 
     # Step 4B: Full 24-Window Train/Test Partition Evaluation
-    train_and_evaluate_custom_windows(master_dataset, train_specs, test_specs)
+    best_rf_name, gamma_lr, gamma_rf = train_and_evaluate_custom_windows(
+        master_dataset, train_specs, test_specs
+    )
 
     # Step 4C: Project the 2026 Season (2023-2025 -> 2026)
-    project_2026_season(master_dataset, pbp_clean, sched_clean)
+    project_2026_season(
+        master_dataset,
+        pbp_clean,
+        sched_clean,
+        best_rf_name=best_rf_name,
+        gamma_lr=gamma_lr,
+        gamma_rf=gamma_rf,
+    )
 
 
 if __name__ == "__main__":
